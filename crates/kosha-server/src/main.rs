@@ -3950,6 +3950,14 @@ impl AppState {
     /// with the next one (the running one's successor, the next flush, or
     /// the idle-flush timer). Concurrent writers to one namespace then stop
     /// queueing behind a publication they have nothing to add to.
+    ///
+    /// Skipping the publish must not skip the lease check that publishing
+    /// makes before it uploads anything: the write is about to be
+    /// acknowledged, and a writer that lost its lease (a stall past the TTL
+    /// inside the request) must refuse it, not acknowledge a write its fence
+    /// is about to drop. So when a publication is running, this still asks
+    /// [`WriterLeases::token`]: a lease that is live locally costs no I/O, so
+    /// the write still never waits on the publication.
     fn publish_namespace_if_idle(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
         let lock = self.publication_lock(ns);
         let idle = match lock.try_lock() {
@@ -3960,7 +3968,10 @@ impl AppState {
         if idle {
             self.publish_namespace(ns)
         } else {
-            Ok(())
+            // No `fence_namespace` here: it needs the publication lock this
+            // write does not hold. The running publication, or the lease
+            // renewer, fences the namespace and drops its unpublished state.
+            self.writer_leases.token(ns, &self.controller).map(|_| ())
         }
     }
 

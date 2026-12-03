@@ -826,3 +826,202 @@ fn two_indexers_coordinate_compaction_with_per_namespace_compaction_leases() {
         .writer_leases
         .try_acquire_compaction_lease(&ns(), &indexer_b.controller));
 }
+
+// ─── Zombie-writer regression tests ────────────────────────────────────────
+//
+// A write must not be acknowledged by a writer that lost its lease while the
+// request was in flight. The tests simulate the stall with `HookedWal`.
+
+/// A local WAL whose next group commit first runs a hook: a writer that
+/// stalls after its lease check and before it acknowledges the write. It
+/// needs no production seam; the hook runs inside the request.
+type AppendHook = Box<dyn FnOnce() + Send>;
+
+#[derive(Clone)]
+struct HookedWal {
+    inner: kosha_write::wal::LocalWalStore,
+    before_next_append: Arc<Mutex<Option<AppendHook>>>,
+}
+
+impl std::fmt::Debug for HookedWal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookedWal").finish_non_exhaustive()
+    }
+}
+
+impl HookedWal {
+    fn new(dir: PathBuf) -> Self {
+        // `Indexer::new` creates the default WAL directory; a store passed to
+        // `with_wal_stores` is expected to exist already.
+        std::fs::create_dir_all(&dir).unwrap();
+        Self {
+            inner: kosha_write::wal::LocalWalStore::new(dir),
+            before_next_append: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn before_next_append(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_next_append.lock().unwrap() = Some(Box::new(hook));
+    }
+}
+
+impl kosha_write::wal::WalStore for HookedWal {
+    fn append_batch(&self, first_lsn: u64, bytes: &[u8]) -> Result<(), KoshaError> {
+        let hook = self.before_next_append.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.inner.append_batch(first_lsn, bytes)
+    }
+    fn list(&self) -> Result<Vec<u64>, KoshaError> {
+        self.inner.list()
+    }
+    fn read(&self, first_lsn: u64) -> Result<Vec<u8>, KoshaError> {
+        self.inner.read(first_lsn)
+    }
+    fn delete(&self, first_lsns: &[u64]) -> Result<(), KoshaError> {
+        self.inner.delete(first_lsns)
+    }
+    fn truncate_torn_tail(&self, first_lsn: u64, complete_len: usize) -> Result<(), KoshaError> {
+        self.inner.truncate_torn_tail(first_lsn, complete_len)
+    }
+    fn read_meta(&self, name: &str) -> Result<Option<Vec<u8>>, KoshaError> {
+        self.inner.read_meta(name)
+    }
+    fn write_meta(&self, name: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+        self.inner.write_meta(name, bytes)
+    }
+}
+
+fn unique_dir(label: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "kosha-lease-{label}-{}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ))
+}
+
+/// Like [`state`], with its own lease TTL and, optionally, a WAL store.
+fn state_with(
+    shared: &Arc<Mutex<kosha_control::Controller>>,
+    role: role::Role,
+    ttl: Duration,
+    wal_store: Option<Arc<dyn kosha_write::wal::WalStore>>,
+) -> AppState {
+    AppState::with_options(
+        unique_dir("data"),
+        StateOptions {
+            control_store: Some(Box::new(LeasedStore::new(shared.clone()))),
+            role: Some(role),
+            writer_lease_ttl: Some(ttl),
+            writer_lease: Some(true),
+            wal_store,
+            ..Default::default()
+        },
+    )
+}
+
+/// Writer A passes its lease check, then stalls longer than the lease TTL
+/// inside the request (here, in the WAL commit). Writer B takes the lease. A
+/// must not tell the client the write succeeded.
+///
+/// The refusal comes from the publish step at the end of `index_into`
+/// (`publish_namespace_if_idle`), which re-checks the lease before it uploads
+/// anything. The next test covers the case where that step finds another
+/// publication already running.
+#[test]
+fn a_write_is_not_acknowledged_after_the_lease_was_lost_mid_request() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let ttl = Duration::from_secs(1);
+    let wal = HookedWal::new(unique_dir("wal"));
+    let a = state_with(
+        &shared,
+        role::Role::Ingest,
+        ttl,
+        Some(Arc::new(wal.clone())),
+    );
+
+    // The first write takes the lease (token 1).
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+
+    let takeover = shared.clone();
+    wal.before_next_append(move || {
+        // A stalls past its TTL; the Postgres row expires; B takes it over.
+        std::thread::sleep(ttl + Duration::from_millis(300));
+        takeover
+            .lock()
+            .unwrap()
+            .acquire_writer_lease(&ns(), "writer-b", Duration::from_secs(60));
+    });
+    let response = write(&a, &["a2"]);
+
+    assert_eq!(
+        shared.lock().unwrap().writer_lease_token(&ns()),
+        Some(2),
+        "precondition: B took the lease while A's request was in flight"
+    );
+    assert_eq!(
+        status(&response),
+        503,
+        "A acknowledged a write after it lost the lease: {response}"
+    );
+}
+
+/// Same stall as above, but another publication of the namespace is in flight
+/// (its lock is held). The write's closing `publish_namespace_if_idle` leaves
+/// the publishing to that publication, and must still check the lease on its
+/// own: otherwise the client gets a 200 for a write whose writer no longer
+/// owns the namespace, and the in-flight publisher's fence then drops the
+/// write's buffered state.
+#[test]
+fn a_write_is_not_acknowledged_after_lease_loss_while_a_publication_is_in_flight() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let ttl = Duration::from_secs(1);
+    let wal = HookedWal::new(unique_dir("wal"));
+    let a = Arc::new(state_with(
+        &shared,
+        role::Role::Ingest,
+        ttl,
+        Some(Arc::new(wal.clone())),
+    ));
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+
+    // Another publication holds the namespace's publication lock.
+    let lock = a.publication_lock(&ns());
+    let _in_flight = lock.lock().unwrap();
+
+    let takeover = shared.clone();
+    wal.before_next_append(move || {
+        std::thread::sleep(ttl + Duration::from_millis(300));
+        takeover
+            .lock()
+            .unwrap()
+            .acquire_writer_lease(&ns(), "writer-b", Duration::from_secs(60));
+    });
+    // On a thread, so a write that blocks on the held lock fails the test
+    // instead of hanging it.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = Arc::clone(&a);
+    std::thread::spawn(move || {
+        let _ = tx.send(write(&writer, &["a2"]));
+    });
+    let response = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the write blocked on the publication lock");
+
+    assert_eq!(
+        shared.lock().unwrap().writer_lease_token(&ns()),
+        Some(2),
+        "precondition: B took the lease while A's request was in flight"
+    );
+    assert_eq!(
+        status(&response),
+        503,
+        "A acknowledged a write after it lost the lease: {response}"
+    );
+}
