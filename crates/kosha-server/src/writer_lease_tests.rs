@@ -1025,3 +1025,57 @@ fn a_write_is_not_acknowledged_after_lease_loss_while_a_publication_is_in_flight
         "A acknowledged a write after it lost the lease: {response}"
     );
 }
+
+/// Known bug. A is paused past its TTL with an acknowledged, unpublished
+/// write (`a2`). B takes the lease, publishes and releases it. A's next write
+/// arrives before A's lease renewer runs, so `token()` quietly re-acquires the
+/// lease under a new token. A's publish then sees no token change, and the
+/// rebase publishes `a2`, which is stale work from before the takeover. The
+/// publish-time check at `publish_namespace_with_fencing` exists to stop this.
+#[test]
+#[ignore = "known bug: re-acquiring the lease under a new token hides the pause from the publish-time check"]
+fn a_writer_that_re_acquires_a_lease_after_a_takeover_does_not_publish_stale_work() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let ttl = Duration::from_millis(500);
+    let a = state_with(&shared, role::Role::Ingest, ttl, None);
+    let b = state_with(
+        &shared,
+        role::Role::Standalone,
+        Duration::from_secs(60),
+        None,
+    );
+
+    // A publishes a1, then acknowledges a2 without flushing it.
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(status(&write(&a, &["a2"])), 200);
+    assert_eq!(committed_docs(&shared), 1);
+
+    // A is paused past its TTL. B takes over (token 2), publishes b1, and
+    // releases the lease, as a graceful shutdown would.
+    std::thread::sleep(ttl + Duration::from_millis(300));
+    assert_eq!(status(&write(&b, &["b1"])), 200);
+    assert_eq!(status(&flush(&b)), 200);
+    b.writer_leases.release(&ns(), &b.controller);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(committed_docs(&shared), 2);
+
+    // A wakes and a write reaches it before its renewer has run. Its local
+    // lease has lapsed, so `token()` re-acquires under token 3.
+    let _ = write(&a, &["a3"]);
+    assert_eq!(
+        shared.lock().unwrap().writer_lease_token(&ns()),
+        Some(3),
+        "precondition: A re-acquired the lease after B held and released it"
+    );
+
+    // Whatever the fix does with a3, the pre-takeover a2 must not publish
+    // next to b1: that would be stale work under the new token.
+    let _ = flush(&a);
+    assert!(
+        committed_docs(&shared) <= 3,
+        "A published a2 (stale, from before the takeover) under its new token: \
+         {} documents committed (a1 + b1 + a2 + a3 = 4)",
+        committed_docs(&shared)
+    );
+}
